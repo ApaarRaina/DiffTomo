@@ -220,7 +220,7 @@ class _BackprojectionFunction(torch.autograd.Function):
                 detector_spacing,
                 coverage,
                 distance,
-                "f",
+                "p",
             )
         else:
             image = backward_siddon_cpu(
@@ -231,7 +231,7 @@ class _BackprojectionFunction(torch.autograd.Function):
                 detector_spacing,
                 coverage,
                 distance,
-                "f",
+                "p",
                 workers,
             )
 
@@ -248,7 +248,7 @@ class _BackprojectionFunction(torch.autograd.Function):
                 ctx.detector_spacing,
                 ctx.coverage,
                 ctx.distance,
-                "f",
+                "p",
             )
         else:
             grad_sinogram = forward_siddon_cpu(
@@ -258,7 +258,7 @@ class _BackprojectionFunction(torch.autograd.Function):
                 ctx.detector_spacing,
                 ctx.coverage,
                 ctx.distance,
-                "f",
+                "p",
                 ctx.workers,
             )
 
@@ -281,7 +281,7 @@ class ParallelBeamProjector:
         projections=800,
         detector_bins=800,
         detector_spacing=1,
-        coverage=2 * torch.pi,
+        coverage=torch.pi,
         distance=300,
         type="line",
         device="cpu",
