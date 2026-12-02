@@ -79,7 +79,7 @@ class DGR:
         return recon_img
 
 
-    def reconstruct(self, sinogram, image_size, box_size=(9, 9), lamdas=(1.0, 0.6), no_of_estimators=1.5e5, iterations=2e4):
+    def reconstruct(self, sinogram, image_size, box_size=(9, 9), lamdas=(2.0, 0.1), no_of_estimators=1.5e5, iterations=1e4):
 
         if len(image_size) == 2:
             warnings.warn("Image size is 2D Expected size to be in 4D of shape (B, C, H, W) will go by (1, 1, H, W)", UserWarning)

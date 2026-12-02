@@ -2,17 +2,18 @@ import torch
 import torch.nn as nn
 import matplotlib.pyplot as plt
 import math
+from tqdm.auto import tqdm
 
 
 class TVDenoising:
     def __init__(
         self, projector, image_shape=None, iterations=100,
-        lamda=0.1, device="cpu"
+        lamda=0.1, lr=0.02, device="cpu"
     ):
         self.projector = projector
         self.iterations = iterations
         self.device = device
-        self.lr = 0.02
+        self.lr = lr
         self.lam = lamda
         self.image_shape = image_shape
 
@@ -59,7 +60,8 @@ class TVDenoising:
         optimizer = torch.optim.Adam([image], lr=self.lr)
         mse_loss = nn.MSELoss()
 
-        for _ in range(self.iterations):
+        pbar = tqdm(range(self.iterations), desc="TV optimisation")
+        for _ in pbar:
             projected = self.projector.forward(image)
 
             D_f = mse_loss(projected, sino_sparse)
@@ -70,6 +72,11 @@ class TVDenoising:
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
+
+            pbar.set_postfix({
+                "TV loss": f"{R_x.item():.6f}",
+                "Data loss": f"{D_f.item():.6f}",
+            })
 
         return image.detach()
 
@@ -308,7 +315,8 @@ class TGVDenoising:
         u_bar = u.clone()
         w_bar = w.clone()
 
-        for it in range(self.iterations):
+        pbar = tqdm(range(self.iterations), desc="TGV optimisation")
+        for it in pbar:
             # Data fidelity dual update.
             r = (
                 r + sigma * (self._A(u_bar) - b)
@@ -335,6 +343,25 @@ class TGVDenoising:
             # Extrapolation.
             u_bar = u + self.theta * (u - u_old)
             w_bar = w + self.theta * (w - w_old)
+
+            # Compute objective terms for progress monitoring.
+            with torch.no_grad():
+                data_loss = 0.5 * torch.sum((self._A(u) - b) ** 2)
+
+                first_order = self.grad(u) - w
+                second_order = self.epsilon(w)
+
+                tv_loss = (
+                    self.alpha1
+                    * torch.sqrt(torch.sum(first_order ** 2, dim=1)).sum()
+                    + self.alpha2
+                    * torch.sqrt(torch.sum(second_order ** 2, dim=1)).sum()
+                )
+
+            pbar.set_postfix({
+                "TV loss": f"{tv_loss.item():.6f}",
+                "Data loss": f"{data_loss.item():.6f}",
+            })
 
             if self.verbose and (
                 it % 10 == 0 or it == self.iterations - 1

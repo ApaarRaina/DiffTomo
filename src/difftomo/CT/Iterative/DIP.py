@@ -26,7 +26,9 @@ class DRPDenoising:
 
         z = self.projector.FBP(p).detach()
 
-        for epoch in tqdm(range(self.epochs)):
+        pbar = tqdm(range(self.epochs), desc="DRP Reconstruction")
+
+        for epoch in pbar:
             with torch.no_grad():
                 x = prior(z)
                 delta = self.projector.backward(p - self.projector.forward(x))
@@ -37,6 +39,10 @@ class DRPDenoising:
                 optimizer.zero_grad()
                 loss.backward()
                 optimizer.step()
+
+            pbar.set_postfix(
+                loss=f"{loss.item():.6f}"
+            )
 
         with torch.no_grad():
             return prior(z)
