@@ -16,7 +16,8 @@ dependencies = [
     "scipy",
     "gdown",
     "torch",
-    "torchvision"
+    "torchvision",
+    "pytorch-msssim",
 ]
 
 [tool.setuptools.packages.find]
