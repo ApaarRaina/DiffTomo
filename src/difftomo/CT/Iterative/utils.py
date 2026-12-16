@@ -1,35 +1,12 @@
-"""
-Utilities for gain-optimised FBP.
-
-Contents
---------
-- sinogram preparation
-- sinogram view interpolation (Fourier zero-padding, linear, custom) + range matching
-- FBP ramp filter construction
-- regularisers: kernel (streak), TV, TGV
-- RED-style denoisers: NLM, BM3D
-"""
-
 import math
 
 import torch
 import torch.nn.functional as F
 
-try:
-    import bm3d as _bm3d
-except ImportError:
-    _bm3d = None
 
-
-REG_TYPES = ("kernel", "tv", "tgv", "nlm", "bm3d")
 GAIN_INITS = ("zeros", "random")
 FILTER_TYPES = ("ram-lak", "shepp-logan", "cosine", "hamming", "hann")
 INTERP_METHODS = ("fourier", "fourier_flip", "linear", "none")
-INTERP_RANGES = ("clip", "rescale", None)
-
-
-def bm3d_available():
-    return _bm3d is not None
 
 
 # ==========================================================
@@ -128,39 +105,13 @@ def linear_interpolate_views(sino, num_out):
     )
 
 
-def _match_range(out, ref, mode):
-    """Force `out` into the [min, max] range of `ref`, per batch item."""
-
-    if mode is None:
-        return out
-
-    dims = (1, 2, 3)
-    lo = ref.amin(dim=dims, keepdim=True)
-    hi = ref.amax(dim=dims, keepdim=True)
-
-    if mode == "clip":
-        return torch.minimum(torch.maximum(out, lo), hi)
-
-    if mode == "rescale":
-        o_lo = out.amin(dim=dims, keepdim=True)
-        o_hi = out.amax(dim=dims, keepdim=True)
-        scaled = (out - o_lo) / (o_hi - o_lo).clamp(min=1e-12)
-        return scaled * (hi - lo) + lo
-
-    raise ValueError(f"match_range must be one of {INTERP_RANGES}.")
-
-
-def interpolate_sinogram(sino, num_out, method="fourier",
-                         match_range="clip", **kwargs):
+def interpolate_sinogram(sino, num_out, method="fourier", **kwargs):
     """
     method: "fourier" | "fourier_flip" | "linear" | "none" | callable.
         A callable must have the signature  f(sino (B,1,V,D), num_out, **kwargs)
         and return (B,1,num_out,D). Use this to plug in a custom algorithm.
 
-    match_range: "clip" | "rescale" | None
-        clip    : clamp the result to [min, max] of the sparse sinogram.
-        rescale : affinely map the result's min/max onto the sparse min/max.
-        None    : leave the interpolated values untouched.
+    The interpolated values are returned untouched (no clipping or rescaling).
     """
 
     with torch.no_grad():
@@ -184,8 +135,6 @@ def interpolate_sinogram(sino, num_out, method="fourier",
 
         if out.shape != (sino.shape[0], sino.shape[1], num_out, sino.shape[3]):
             raise ValueError(f"Interpolator returned shape {tuple(out.shape)}.")
-
-        out = _match_range(out, sino, match_range)
 
     return out.detach()
 
@@ -357,109 +306,157 @@ def tgv_regulariser(image, w, alpha1=1.0, alpha0=2.0, eps=1e-6):
 
     return alpha1 * term1.mean() + alpha0 * term0.mean()
 
-
-# ==========================================================
-# NLM
-# ==========================================================
-
-def _nlm_pass(x, h, patch_radius, search_radius):
-
-    B, C, H, W = x.shape
-
-    s = search_radius
-    p = patch_radius
-
-    offsets = [
-        (dy_, dx_)
-        for dy_ in range(-s, s + 1)
-        for dx_ in range(-s, s + 1)
-        if (dy_, dx_) != (0, 0)
-    ]
-
-    padded = F.pad(x, (s, s, s, s), mode="reflect")
-
-    def shifted(dy_, dx_):
-        return padded[:, :, s + dy_:s + dy_ + H, s + dx_:s + dx_ + W]
-
-    distances = []
-
-    for dy_, dx_ in offsets:
-
-        diff_sq = (x - shifted(dy_, dx_)) ** 2
-
-        if p > 0:
-            d = F.avg_pool2d(
-                diff_sq,
-                kernel_size=2 * p + 1,
-                stride=1,
-                padding=p,
-                count_include_pad=False
-            )
-        else:
-            d = diff_sq
-
-        distances.append(d)
-
-    d_min = distances[0]
-    for d in distances[1:]:
-        d_min = torch.minimum(d_min, d)
-
-    numerator = x.clone()
-    denominator = torch.ones_like(x)
-
-    for (dy_, dx_), d in zip(offsets, distances):
-
-        w = torch.exp(-(d - d_min) / (h**2))
-
-        numerator += w * shifted(dy_, dx_)
-        denominator += w
-
-    return numerator / denominator
+# --------------------------------------------------------------------------------------
+# Parallel-beam geometry
+# --------------------------------------------------------------------------------------
+def detector_positions(n_detectors, device="cpu", spacing=1.0, shift=0.0):
+    """rho_j = (j - (M - 1) / 2 + shift) * spacing   (shift in detector bins)"""
+    return (torch.arange(n_detectors, device=device, dtype=torch.float32) - (n_detectors - 1) / 2.0 + shift) * spacing
 
 
-def nlm_denoise(image, h, patch_radius=2, search_radius=5,
-                passes=1, positivity=False):
-
-    with torch.no_grad():
-
-        out = image.detach()
-
-        for _ in range(passes):
-            out = _nlm_pass(out, h, patch_radius, search_radius)
-
-        if positivity:
-            out = torch.clamp(out, min=0.0)
-
-    return out.detach()
+def num_ray_samples(height, width):
+    """Number of 1-pixel-spaced samples needed to cover the image diagonal."""
+    return int(math.ceil(math.sqrt(height ** 2 + width ** 2)))
 
 
-# ==========================================================
-# BM3D
-# ==========================================================
+def ray_points(theta, rho, n_samples):
+    """
+    theta: (k,) radians, rho: (k, m) -> sample points (k, m, S, 2) as (x, y) in centred pixel units.
+        p(s) = rho * (cos, sin) + s * (-sin, cos)      (lies on  x cos + y sin = rho)
+    """
+    s = torch.arange(n_samples, device=theta.device, dtype=torch.float32) - (n_samples - 1) / 2.0
+    c = torch.cos(theta)[:, None, None]
+    sn = torch.sin(theta)[:, None, None]
+    r = rho[:, :, None]
+    x = r * c - s * sn
+    y = r * sn + s * c
+    return torch.stack((x, y), dim=-1)
 
-def bm3d_denoise(image, sigma, positivity=False):
 
-    if _bm3d is None:
-        raise ImportError("BM3D requires: pip install bm3d")
+def fan_ray_points(theta, u, n_samples, sid, sdd, curved=False):
+    """
+    Fan-beam rays. Source at sid * (cos theta, sin theta); the detector sits on the opposite side of the
+    rotation centre at source-detector distance sdd. u (k, m) is the detector coordinate of each ray
+    (distance from the central ray: along a flat detector, or arc length on a curved/equiangular one).
+    -> sample points (k, m, S, 2), spaced 1 pixel apart along each ray (ray direction is a unit vector).
+    """
+    n = torch.stack((torch.cos(theta), torch.sin(theta)), dim=-1)[:, None, None, :]    # centre -> source
+    t = torch.stack((-torch.sin(theta), torch.cos(theta)), dim=-1)[:, None, None, :]   # detector axis
+    gamma = (u / sdd) if curved else torch.atan(u / sdd)                               # fan angle of each ray
+    cg, sg = torch.cos(gamma)[..., None, None], torch.sin(gamma)[..., None, None]
+    d = -cg * n + sg * t                                                               # (k, m, 1, 2) unit dir
+    src = sid * n
+    s_c = sid * cg                                                                     # source -> closest point to centre
+    s = s_c + (torch.arange(n_samples, device=theta.device, dtype=torch.float32) - (n_samples - 1) / 2.0)[None, None, :, None]
+    return src + s * d
 
-    with torch.no_grad():
 
-        x = image.detach().cpu().numpy().astype("float32")
+class RayGeometry:
+    """Where the rays are: parallel beam (mode 'p') or fan beam (mode 'f')."""
 
-        out = x.copy()
+    def __init__(self, mode="p", sid=None, sdd=None, curved=False):
+        self.mode, self.sid, self.sdd, self.curved = mode, sid, sdd, curved
 
-        for b in range(x.shape[0]):
-            out[b, 0] = _bm3d.bm3d(
-                x[b, 0],
-                sigma_psd=float(sigma),
-                stage_arg=_bm3d.BM3DStages.ALL_STAGES
-            )
+    def points(self, theta, rho, n_samples):
+        """theta (k,) radians, rho (k, m) detector coordinates -> (k, m, S, 2)"""
+        if self.mode == "p":
+            return ray_points(theta, rho, n_samples)
+        return fan_ray_points(theta, rho, n_samples, self.sid, self.sdd, self.curved)
 
-        out = torch.from_numpy(out).to(
-            device=image.device, dtype=image.dtype
-        )
+    def __repr__(self):
+        if self.mode == "p":
+            return "parallel beam"
+        return f"fan beam (sid={self.sid}, sdd={self.sdd}, {'curved' if self.curved else 'flat'} detector)"
 
-        if positivity:
-            out = torch.clamp(out, min=0.0)
 
-    return out.detach()
+def pixel_to_unit(points, height, width):
+    """Centred pixel coords (..., 2) -> [0, 1]^2 coords over the full image area + validity mask."""
+    u = (points[..., 0] + width / 2.0) / width
+    v = (points[..., 1] + height / 2.0) / height
+    unit = torch.stack((u, v), dim=-1)
+    valid = (u >= 0) & (u <= 1) & (v >= 0) & (v <= 1)
+    return unit, valid
+
+
+def ray_transform(image, angles_deg, n_detectors=None, detector_spacing=1.0, geometry=None, view_chunk=32,
+                  detector_shift=0.0, detector_sign=1.0):
+    """
+    Differentiable reference forward projector (parallel or fan beam, selected by `geometry`, a RayGeometry;
+    default parallel). Bilinear sampling every 1 pixel along each ray, summed.
+    image: (H, W) or (1, 1, H, W);  angles_deg: (K,)  ->  sinogram (K, M)
+    """
+    geometry = geometry or RayGeometry("p")
+    image = image.reshape(1, 1, *image.shape[-2:]).float()
+    H, W = image.shape[-2:]
+    device = image.device
+    M = n_detectors or num_ray_samples(H, W)
+    S = num_ray_samples(H, W)
+
+    angles = torch.as_tensor(angles_deg, dtype=torch.float32, device=device)
+    theta_all = torch.deg2rad(angles)
+    rho_all = detector_sign * detector_positions(M, device, detector_spacing, detector_shift)
+
+    out = []
+    for start in range(0, len(angles), view_chunk):
+        theta = theta_all[start:start + view_chunk]
+        rho = rho_all[None].expand(len(theta), M)
+        pts = geometry.points(theta, rho, S)                              # (k, M, S, 2)
+        grid = torch.stack((pts[..., 0] / (W / 2.0), pts[..., 1] / (H / 2.0)), dim=-1)  # [-1, 1]
+        vals = F.grid_sample(image.expand(len(theta), -1, -1, -1), grid,
+                             mode="bilinear", padding_mode="zeros", align_corners=False)
+        out.append(vals.squeeze(1).sum(dim=-1))                           # (k, M)
+    return torch.cat(out, dim=0)
+
+
+def radon_transform(image, angles_deg, n_detectors=None, detector_spacing=1.0, view_chunk=32):
+    """Parallel-beam version of `ray_transform`."""
+    return ray_transform(image, angles_deg, n_detectors, detector_spacing, RayGeometry("p"), view_chunk)
+
+
+# --------------------------------------------------------------------------------------
+# Filtered back-projection
+# --------------------------------------------------------------------------------------
+def ramp_filter(sinogram):
+    """Ram-Lak filter along the detector axis (last dim), zero padded. sinogram: (..., M) -> (..., M)"""
+    M = sinogram.shape[-1]
+    n_pad = max(64, 2 ** int(math.ceil(math.log2(2 * M))))
+    freqs = torch.fft.fftfreq(n_pad, d=1.0, device=sinogram.device).abs()
+    padded = F.pad(sinogram.float(), (0, n_pad - M))
+    return torch.fft.ifft(torch.fft.fft(padded, dim=-1) * freqs, dim=-1).real[..., :M]
+
+
+def fbp(sinogram, angles_deg, output_size, view_chunk=60):
+    """
+    Parallel-beam FBP with a ramp (Ram-Lak) filter, consistent with `radon_transform`.
+
+    sinogram: (K, M), angles_deg: (K,), output_size: (H, W)  ->  (H, W)
+    """
+    K, M = sinogram.shape
+    H, W = output_size
+    device = sinogram.device
+
+    filtered = ramp_filter(sinogram)
+
+    # ---- back-projection ----
+    angles = torch.deg2rad(torch.as_tensor(angles_deg, dtype=torch.float32, device=device))
+    xs = torch.arange(W, device=device, dtype=torch.float32) - (W - 1) / 2.0
+    ys = torch.arange(H, device=device, dtype=torch.float32) - (H - 1) / 2.0
+    yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+    xx, yy = xx.reshape(1, -1), yy.reshape(1, -1)
+
+    recon = torch.zeros(H * W, device=device)
+    for start in range(0, K, view_chunk):
+        th = angles[start:start + view_chunk, None]
+        t = xx * torch.cos(th) + yy * torch.sin(th) + (M - 1) / 2.0   # fractional detector index
+        i0 = t.floor()
+        w = t - i0
+        i0 = i0.long()
+        q = filtered[start:start + view_chunk]
+
+        def sample(idx):
+            ok = (idx >= 0) & (idx < M)
+            return torch.gather(q, 1, idx.clamp(0, M - 1)) * ok
+
+        recon += ((1 - w) * sample(i0) + w * sample(i0 + 1)).sum(dim=0)
+
+    return (recon * math.pi / K).reshape(H, W)
