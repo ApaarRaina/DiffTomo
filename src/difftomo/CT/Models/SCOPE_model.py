@@ -14,13 +14,11 @@ class HashEncoding2D(nn.Module):
     the L features are concatenated -> output dim L * F.
 
     Paper hyper-parameters: L = 8, F = 8, N_min = 2, b = 2.
-    The paper lists T = 2^24, which would be ~4 GB of parameters for a 2D image whose finest
-    level only has 257^2 vertices, so the default here is 2^19 (raise it if you need to).
     """
 
     PRIMES = (1, 2654435761)
 
-    def __init__(self, n_levels=8, n_features=8, log2_hashmap_size=19,
+    def __init__(self, n_levels=8, n_features=8, log2_hashmap_size=24,
                  base_resolution=2, per_level_scale=2.0):
         super().__init__()
         self.n_levels = n_levels
