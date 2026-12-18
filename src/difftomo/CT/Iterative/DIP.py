@@ -5,7 +5,7 @@ from tqdm import tqdm
 
 
 class DRPDenoising:
-    def __init__(self, projector, epochs=250, inner_steps=50, step_size=0.25, lr=5e-4):
+    def __init__(self, projector, epochs=250, inner_steps=200, step_size=0.25, lr=5e-4):
         self.projector = projector
         self.epochs = epochs
         self.inner_steps = inner_steps
@@ -26,12 +26,19 @@ class DRPDenoising:
 
         z = self.projector.FBP(p).detach()
 
+        with torch.no_grad():
+            ray_sum = self.projector.forward(torch.ones_like(z))
+            R = torch.where(ray_sum > 1e-6, 1.0 / ray_sum, torch.zeros_like(ray_sum))
+
+            pix_sum = self.projector.backward(torch.ones_like(p))
+            C = torch.where(pix_sum > 1e-6, 1.0 / pix_sum, torch.zeros_like(pix_sum))
+
         pbar = tqdm(range(self.epochs), desc="DRP Reconstruction")
 
         for epoch in pbar:
             with torch.no_grad():
                 x = prior(z)
-                delta = self.projector.backward(p - self.projector.forward(x))
+                delta = C * self.projector.backward(R * (p - self.projector.forward(x)))
                 z = x + self.beta * delta
 
             for _ in range(self.inner_steps):

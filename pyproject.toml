@@ -18,6 +18,9 @@ dependencies = [
     "torch",
     "torchvision",
     "pytorch-msssim",
+    "SimpleITK",
+    "commentjson",
+    "h5py",
 ]
 
 [tool.setuptools.packages.find]

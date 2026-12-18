@@ -1,307 +1,201 @@
-import math
+"""
+This module is adapted from the original implementation by Qing Wu
+(ShanghaiTech University, April 17, 2023), extended from parallel-beam to fan-beam rays.
 
+original implementation at: https://github.com/iwuqing/SCOPE
+"""
+
+import os
+
+import numpy as np
 import torch
-import torch.nn.functional as F
-from tqdm import tqdm
-import warnings
+import tinycudann as tcnn
+from torch.utils import data
+from torch.optim import lr_scheduler
 
-from difftomo.CT.Models import MLPSCOPE
-from .utils import (
-    RayGeometry,
-    detector_positions,
-    num_ray_samples,
-    pixel_to_unit,
-    fbp,
-    ray_transform,
-)
+from .utils import TestData, TrainData     # fan-beam versions (scope_fan_utils.py)
 
 
 class SCOPE:
     """
-    Self-supervised COordinate Projection nEtwork for sparse-view CT
-    (Wu et al., "Self-Supervised Coordinate Projection Network for Sparse-View CT", arXiv:2209.05483)
+    Self-supervised COordinate Projection nEtwork (Wu et al., arXiv:2209.05483), fan-beam rays.
 
-    1. Learn an implicit function f_theta(x, y) -> intensity (hash encoding + MLP) by matching
-       its ray sums to the acquired sparse-view sinogram (L1 loss, Eq. 3-5).
-    2. Re-projection: use the trained network to synthesise a dense-view sinogram, swap the
-       acquired views back in (projection swapping), and run FBP on it.
+    geometry   : FanGeometry (scope_fan_utils.py); gives the detector bins L and the samples per ray.
+                 Validate it first with check_geometry(geometry, image, projector.forward(image)).
+    num_sv, num_dv : number of sparse views (input) / dense views (re-projection)
+    model_path : where train() stores the checkpoint that reprojection() loads
 
-    Works with parallel beam (projector.mode == 'p') and fan beam (projector.mode == 'f').
-
-    projector : optional projector used for the final FBP (can also be given to reconstruct /
-                check_geometry). It must be configured for the *dense* sinogram: projections = number of
-                re-projection views and detector_bins = number of detector bins of the acquired sinogram.
-    convention : "siddon" (default) = the exact ray geometry of your Siddon CUDA kernel, derived from
-                projector.mode / distance / coverage / detector_spacing (nothing to tune);
-                "custom" = use angle_sign / angle_offset / detector_sign / detector_shift / fan_geometry
-                below (also set automatically by `check_geometry` if the siddon geometry does not match).
-    angle_sign / angle_offset (degrees) / detector_sign / detector_shift (bins) : custom conventions;
-                view angle used by SCOPE = angle_sign * angle + angle_offset.
-    fan_geometry : custom fan beam: dict(sid=source-to-centre, sdd=source-to-detector, curved=False).
+    Defaults are the values of the original config.json, except encoding['base_resolution'] = 4:
+    the original feeds coordinates in [-1, 1] to a grid defined on [0, 1]; here the coordinates are in
+    [0, 1], and doubling the base resolution gives the same finest grid over the image.
     """
 
-    def __init__(self, projector=None, device="cuda", hidden_dim=64, num_layers=3, n_levels=8,
-                 n_features=8, log2_hashmap_size=19, base_resolution=2, per_level_scale=2.0,
-                 convention="siddon", angle_sign=1.0, angle_offset=0.0, detector_sign=1.0,
-                 detector_shift=0.0, fan_geometry=None):
-        self.projector = projector
-        self.device = device
-        self.convention = convention
-        self.angle_sign = float(angle_sign)
-        self.angle_offset = float(angle_offset)
-        self.detector_sign = float(detector_sign)
-        self.detector_shift = float(detector_shift)
-        self.fan_geometry = fan_geometry
-        self.net_kwargs = dict(
-            hidden_dim=hidden_dim,
-            num_layers=num_layers,
-            n_levels=n_levels,
-            n_features=n_features,
-            log2_hashmap_size=log2_hashmap_size,
-            base_resolution=base_resolution,
-            per_level_scale=per_level_scale,
-        )
+    def __init__(self, geometry, num_sv=90, num_dv=720, model_path="model/checkpoint.pth",
+                 lr=1e-3, epoch=5000, gpu=1, summary_epoch=500, sample_N=10, batch_size=1,
+                 encoding=None, network=None):
+        self.geometry = geometry
+        self.num_sv = num_sv
+        self.num_dv = num_dv
+        self.L = geometry.num_bins                  # detector bins (rays per view)
+        self.n_samples = geometry.n_samples         # sample points per ray
+        self.model_path = model_path
 
-    # ------------------------------------------------------------------ geometry
-    def get_projector(self, projector=None):
-        """The projector passed in (else the one given to __init__), validated through projector.mode."""
-        p = projector if projector is not None else self.projector
-        if p is None:
-            return None
-        mode = getattr(p, "mode", None)
-        if mode not in ("p", "f"):
-            raise ValueError(f"Unknown projector.mode {mode!r}, expected 'p' (parallel) or 'f' (fan beam)")
-        return p
+        self.lr = lr
+        self.epoch = epoch
+        self.gpu = gpu
+        self.summary_epoch = summary_epoch
+        self.sample_N = sample_N
+        self.batch_size = batch_size
 
-    def geometry(self, projector=None):
-        """(detector_spacing, angular coverage in degrees), taken from the projector if given."""
-        p = self.get_projector(projector)
-        if p is None:
-            return 1.0, 180.0
-        return float(p.detector_spacing), math.degrees(float(p.coverage))
+        self.encoding = encoding if encoding is not None else {
+            "otype": "Grid",
+            "type": "Hash",
+            "n_levels": 9,
+            "n_features_per_level": 8,
+            "log2_hashmap_size": 24,
+            "base_resolution": 4,
+            "per_level_scale": 1.95,
+            "interpolation": "Linear"
+        }
+        self.network = network if network is not None else {
+            "otype": "FullyFusedMLP",
+            "activation": "ReLU",
+            "output_activation": "Sigmoid",
+            "n_neurons": 128,
+            "n_hidden_layers": 4
+        }
 
-    def explicit_fan_geometry(self, p):
-        """RayGeometry from fan_geometry / explicit sid-sdd attributes of the projector, else None."""
-        g = dict(self.fan_geometry or {})
+        self.device = torch.device('cuda:{}'.format(str(self.gpu) if torch.cuda.is_available() else 'cpu'))
+        self.model = None
+        self.sv_sinogram = None
 
-        def first(*names):
-            for n in names:
-                if getattr(p, n, None) is not None:
-                    return float(getattr(p, n))
-            return None
+    def _build_model(self):
+        return tcnn.NetworkWithInputEncoding(n_input_dims=2, n_output_dims=1,
+                                             encoding_config=self.encoding,
+                                             network_config=self.network).to(self.device)
 
-        sid = g.get("sid") or first("sid", "source_distance", "source_to_center", "source_to_origin",
-                                    "source_to_isocenter")
-        sdd = g.get("sdd") or first("sdd", "source_detector_distance", "source_to_detector",
-                                    "source_to_detector_distance")
-        curved = g["curved"] if "curved" in g else str(getattr(p, "detector_type", "flat")).lower() in ("curved", "arc", "equiangular")
-        if sid is None or sdd is None:
-            return None
-        return RayGeometry("f", sid=float(sid), sdd=float(sdd), curved=bool(curved))
-
-    def fan_candidates(self, p):
-        """
-        Possible fan geometries. If sid/sdd are known there is exactly one. Otherwise (a projector with a
-        single `distance`, flat detector) the usual readings of that distance D are tried:
-          (sid=D,   sdd=D )  detector through the rotation centre (spacing measured at the isocentre)
-          (sid=D/2, sdd=D )  D = source-detector distance, centre halfway
-          (sid=D,   sdd=2D)  detector as far behind the centre as the source is in front
-        """
-        known = self.explicit_fan_geometry(p)
-        if known is not None:
-            return [known]
-        D = float(p.distance)
-        return [RayGeometry("f", sid=D, sdd=D), RayGeometry("f", sid=D / 2, sdd=D), RayGeometry("f", sid=D, sdd=2 * D)]
-
-    def ray_geometry(self, projector=None):
-        """RayGeometry (parallel / fan) matching the projector."""
-        p = self.get_projector(projector)
-        if p is None or p.mode == "p":
-            return RayGeometry("p")
-
-        known = self.explicit_fan_geometry(p)
-        if known is None:
-            raise ValueError("The fan-beam distances are ambiguous (the projector only has `distance`). Run "
-                             "scope.check_geometry(phantom, projector) first - it finds them and the angle "
-                             "conventions - or pass SCOPE(..., fan_geometry=dict(sid=..., sdd=..., curved=False)).")
-        return known
-
-    def settings(self, projector=None):
-        """
-        Effective ray conventions for this projector.
-
-        "siddon" - derived from your CUDA kernel (image coords: first axis = rows, second = columns, so
-        everything is mirrored relative to SCOPE's x = column, y = row; detector bin j sits at
-        u = spacing * (j - M/2), i.e. half a bin off-centre):
-          parallel: angle_sign = -1;  fan: angle_sign = +1, source at distance D, detector line D behind
-                    the centre (sid = D, sdd = 2D, flat), D = projector.distance
-        """
-        p = self.get_projector(projector)
-        if p is not None and self.convention == "siddon":
-            if p.mode == "p":
-                return dict(angle_sign=-1.0, angle_offset=0.0, detector_sign=1.0, detector_shift=-0.5,
-                            geom=RayGeometry("p"))
-            D = float(p.distance)
-            return dict(angle_sign=1.0, angle_offset=0.0, detector_sign=1.0, detector_shift=-0.5,
-                        geom=RayGeometry("f", sid=D, sdd=2.0 * D))
-        return dict(angle_sign=self.angle_sign, angle_offset=self.angle_offset, detector_sign=self.detector_sign,
-                    detector_shift=self.detector_shift, geom=self.ray_geometry(p))
-
-    @staticmethod
-    def to_theta(angles_deg, st):
-        """Projector view angles (degrees) -> the angles SCOPE's ray geometry uses (radians)."""
-        return torch.deg2rad(st["angle_sign"] * angles_deg + st["angle_offset"])
-
-    # ------------------------------------------------------------------ helpers
-    def prepare_sinogram(self, sinogram):
-        sinogram = torch.as_tensor(sinogram, dtype=torch.float32, device=self.device)
-        if sinogram.dim() == 4:
-            sinogram = sinogram[0, 0]
-        elif sinogram.dim() == 3:
-            sinogram = sinogram[0]
-        if sinogram.dim() != 2:
-            raise ValueError("sinogram must have shape (K, M), (1, K, M) or (1, 1, K, M)")
+    def _prepare_sinogram(self, sinogram):
+        if isinstance(sinogram, torch.Tensor):
+            sinogram = sinogram.detach().cpu().numpy()
+        sinogram = np.squeeze(np.asarray(sinogram))
+        if sinogram.shape != (self.num_sv, self.L):
+            raise ValueError(f"Expected a sparse sinogram of shape (num_sv, L) = "
+                             f"({self.num_sv}, {self.L}), got {sinogram.shape}")
         return sinogram
 
-    def project_rays(self, net, theta, rho, H, W, geom, chunk=2 ** 20):
-        """
-        Eq. 4: sum f_theta(p) over the sample points of each ray.
-        theta: (k,) radians, rho: (k, m) detector coordinates  ->  predicted projections (k, m)
-        """
-        k, m = rho.shape
-        S = num_ray_samples(H, W)
+    def train(self, sv_sinogram):
+        """sv_sinogram: sparse-view fan-beam sinogram, shape (num_sv, L), numpy array or torch tensor."""
+        sv_sinogram = self._prepare_sinogram(sv_sinogram)
+        self.sv_sinogram = sv_sinogram
 
-        pts = geom.points(theta, rho, S).reshape(-1, 2)
-        unit, valid = pixel_to_unit(pts, H, W)
+        num_sv, n = self.num_sv, self.n_samples
+        epoch, sample_N = self.epoch, self.sample_N
+        DEVICE = self.device
 
-        # only query the network inside the image, points outside contribute 0
-        inside = unit[valid]
-        if inside.shape[0] <= chunk:
-            vals = net(inside).squeeze(-1)
-        else:
-            vals = torch.cat([net(inside[i:i + chunk]).squeeze(-1) for i in range(0, inside.shape[0], chunk)])
+        # data
+        # ------------------------------------
+        train_loader = data.DataLoader(
+            dataset=TrainData(theta=num_sv, sinogram=sv_sinogram, sample_N=sample_N, geometry=self.geometry),
+            batch_size=self.batch_size,
+            shuffle=True
+        )
 
-        intensities = torch.zeros(pts.shape[0], device=pts.device, dtype=vals.dtype)
-        intensities = intensities.masked_scatter(valid, vals)
+        # model & optimizer
+        # ------------------------------------
+        l1_loss_function = torch.nn.L1Loss()  # L1 Loss
+        SCOPE = self._build_model()
+        optimizer = torch.optim.Adam(params=SCOPE.parameters(), lr=self.lr)
+        scheduler = lr_scheduler.StepLR(optimizer, step_size=500, gamma=0.5)
 
-        return intensities.reshape(k, m, S).sum(dim=-1)
-
-    @torch.no_grad()
-    def generate_dense_sinogram(self, net, dense_angles_deg, rho_all, H, W, st, view_chunk=8):
-        """Query the trained network along K_d x M dense-view rays -> (K_d, M)."""
-        M = rho_all.shape[0]
-        out = []
-        for start in tqdm(range(0, len(dense_angles_deg), view_chunk), desc="Re-projecting dense views"):
-            theta = self.to_theta(dense_angles_deg[start:start + view_chunk], st)
-            rho = rho_all[None].expand(len(theta), M)
-            out.append(self.project_rays(net, theta, rho, H, W, st["geom"]))
-        return torch.cat(out, dim=0)
-
-    def swap_projections(self, dense_sinogram, sinogram, angles_deg, coverage_deg):
-        """Projection swapping (Fig. 3): overwrite the dense views that coincide with acquired views."""
-        K_d = dense_sinogram.shape[0]
-        step = coverage_deg / K_d
-        idx = torch.round((angles_deg % coverage_deg) / step).long() % K_d
-        dense_sinogram = dense_sinogram.clone()
-        dense_sinogram[idx] = sinogram
-        return dense_sinogram
-
-    def final_fbp(self, dense_sino, dense_angles_deg, H, W, filter_type=None, projector=None):
-        """FBP of the dense sinogram: your projector's FBP if given, else the built-in (parallel) FBP."""
-        p = self.get_projector(projector)
-        if p is None:
-            return fbp(dense_sino, dense_angles_deg, (H, W))
-
-        kwargs = {} if filter_type is None else {"filter_type": filter_type}   # None -> the projector's own default
-        out = p.FBP(dense_sino[None, None].contiguous(), image_shape=(1, 1, H, W), **kwargs)
-        return out.reshape(H, W)
-
-    # ------------------------------------------------------------------ main entry
-    def reconstruct(self, sinogram, image_size, angles=None, iterations=5000,
-                    views_per_iter=3, rays_per_view=10, reprojection_views=None,
-                    lr=1e-3, lr_decay=0.5, lr_step=500, fbp_filter=None, projector=None):
-        """
-        sinogram : sparse-view sinogram, shape (K, M)   (K views, M detector bins)
-        image_size : (H, W), (C, H, W) or (B, C, H, W); only B = C = 1 is supported
-        angles : K projection angles in degrees. Default: i * coverage / K  (coverage = 180 deg, or the projector's)
-        reprojection_views : K_d, views of the generated dense sinogram. With a projector this is
-                             projector.projections; otherwise default 720 (paper)
-        fbp_filter : filter_type for the projector's FBP (None: the projector's default, e.g. 'shepp-logan' for fan)
-        projector : parallel (mode 'p') or fan (mode 'f') projector for the dense FBP, configured with
-                    projections = K_d and detector_bins = M. Overrides the one given to __init__.
-        Returns the reconstructed image of shape (1, 1, H, W).
-        """
-        projector = self.get_projector(projector)
-
-        if len(image_size) == 2:
-            warnings.warn("Image size is 2D Expected size to be in 4D of shape (B, C, H, W) will go by (1, 1, H, W)", UserWarning)
-            image_size = (1, 1, image_size[0], image_size[1])
-
-        elif len(image_size) == 3:
-            warnings.warn("Image size is 3D Expected size to be in 4D of shape (B, C, H, W) will go by (1, C, H, W)", UserWarning)
-            image_size = (1, image_size[0], image_size[1], image_size[2])
-
-        if image_size[0] != 1 or image_size[1] != 1:
-            raise NotImplementedError("SCOPE is image-specific: only a single 1-channel image (1, 1, H, W) is supported")
-
-        H, W = image_size[-2:]
-
-        sinogram = self.prepare_sinogram(sinogram)
-        K, M = sinogram.shape
-
-        spacing, coverage_deg = self.geometry(projector)
-        st = self.settings(projector)
-
-        if projector is not None:
-            if M != projector.detectors:
-                raise ValueError(f"Sinogram has {M} detector bins but the projector has {projector.detectors}")
-            K_d = int(projector.projections)
-            if reprojection_views is not None and int(reprojection_views) != K_d:
-                raise ValueError(f"reprojection_views={reprojection_views} but projector.projections={K_d}")
-        else:
-            K_d = int(reprojection_views or 720)
-
-        if angles is None:
-            angles_deg = torch.arange(K, device=self.device, dtype=torch.float32) * coverage_deg / K
-        else:
-            angles_deg = torch.as_tensor(angles, dtype=torch.float32, device=self.device)
-        angles_rad = self.to_theta(angles_deg, st)
-        rho_all = st["detector_sign"] * detector_positions(M, self.device, spacing, st["detector_shift"])
-
-        k = min(int(views_per_iter), K)
-        m = min(int(rays_per_view), M)
-
-        net = MLPSCOPE(**self.net_kwargs).to(self.device)
-
-        optimizer = torch.optim.Adam(net.parameters(), lr=lr, betas=(0.9, 0.999), eps=1e-8)
-        scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=lr_step, gamma=lr_decay)
-
-        pbar = tqdm(range(int(iterations)))
-
-        # ---- A. learn the implicit function from the sparse-view sinogram ----
-        for i in pbar:
-            view_idx = torch.randperm(K, device=self.device)[:k]
-            ray_idx = torch.rand(k, M, device=self.device).topk(m, dim=1).indices
-
-            pred = self.project_rays(net, angles_rad[view_idx], rho_all[ray_idx], H, W, st["geom"])
-            target = sinogram[view_idx[:, None], ray_idx]
-
-            loss = F.l1_loss(pred, target)
-
-            pbar.set_postfix({"L1": f"{loss.item():.6f}"})
-
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
+        # train
+        # ------------------------------------
+        for e in range(epoch):
+            SCOPE.train()
+            loss_train = 0
+            for i, (ray_sample, step, projection_l_sample) in enumerate(train_loader):
+                B = ray_sample.shape[0]
+                # the sampled rays, their step lengths and the corresponding projections
+                ray_sample = ray_sample.to(DEVICE).float().view(-1, 2)  # (B*sample_N*n, 2)
+                step = step.to(DEVICE).float()  # (B, sample_N)
+                projection_l_sample = projection_l_sample.to(DEVICE).float()  # (B, sample_N)
+                # forward (tcnn returns fp16: sum in fp32)
+                pre_intensity = SCOPE(ray_sample).float().view(B, sample_N, n)  # (B, sample_N, n)
+                projection_l_sample_pre = torch.sum(pre_intensity, dim=2) * step  # (B, sample_N)
+                # compute loss
+                loss = l1_loss_function(projection_l_sample_pre, projection_l_sample)
+                # backward
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+                # record and print loss
+                loss_train += loss.item()
             scheduler.step()
+            print('{}, (TRAIN0) Epoch[{}/{}], Lr:{}, Loss:{:.6f}'.
+                  format(num_sv, e + 1, epoch, scheduler.get_last_lr()[0], loss_train / len(train_loader)))
 
-        # ---- B. re-projection reconstruction ----
+            if (e + 1) % self.summary_epoch == 0:
+                model_dir = os.path.dirname(self.model_path)
+                if model_dir:
+                    os.makedirs(model_dir, exist_ok=True)
+                torch.save(SCOPE.state_dict(), self.model_path)
+
+        self.model = SCOPE
+        return SCOPE
+
+    def reprojection(self, sv_sinogram=None):
+        """
+        Generates the dense-view fan-beam sinogram (num_dv, L) with the trained model (loaded from model_path),
+        then swaps the acquired sparse views back in (data consistency). Returns a numpy array.
+        """
+        if sv_sinogram is None:
+            if self.sv_sinogram is None:
+                raise ValueError("Pass the sparse sinogram, or call train() first")
+            sv_sinogram = self.sv_sinogram
+        sin_original = self._prepare_sinogram(sv_sinogram)
+
+        num_sv, num_dv, L, n = self.num_sv, self.num_dv, self.L, self.n_samples
+        scale = int(num_dv / num_sv)
+        DEVICE = self.device
+
+        # dataloader
+        # ------------------------------------
+        test_loader = data.DataLoader(
+            dataset=TestData(theta=num_dv, geometry=self.geometry),
+            batch_size=self.batch_size,
+            shuffle=False
+        )
+
+        # model
+        # ------------------------------------
+        SCOPE = self._build_model()
+        SCOPE.load_state_dict(torch.load(self.model_path))
+
+        # reprojetion
+        # ------------------------------------
+        sin_pre = np.zeros(shape=(num_dv, L))
         with torch.no_grad():
-            dense_angles = torch.arange(K_d, device=self.device, dtype=torch.float32) * coverage_deg / K_d
+            SCOPE.eval()
+            for i, (ray_sample, step) in enumerate(test_loader):
+                print(i, len(test_loader))
+                B = ray_sample.shape[0]
+                # all the fan rays from each view
+                ray_sample = ray_sample.to(DEVICE).float().view(-1, 2)  # (B*L*n, 2)
+                step = step.to(DEVICE).float()  # (B, L)
+                # forward
+                pre_intensity = SCOPE(ray_sample).float().view(B, L, n)  # (B, L, n)
+                # projection i.e, Equ. 2 (times the step length: line integral in pixel units)
+                projection_l_sample_pre = torch.sum(pre_intensity, dim=2) * step  # (B, L)
+                temp = projection_l_sample_pre.cpu().detach().float().numpy()
+                if i == 0:
+                    sin_pre = temp
+                else:
+                    sin_pre = np.concatenate((sin_pre, temp), axis=0)
 
-            dense_sino = self.generate_dense_sinogram(net, dense_angles, rho_all, H, W, st)
-            dense_sino = self.swap_projections(dense_sino, sinogram, angles_deg, coverage_deg)
+        # data consistency
+        k = 0
+        for i in range(len(sin_pre)):
+            if i % scale == 0:
+                sin_pre[i, :] = sin_original[k, :]
+                k = k + 1
 
-            recon_img = self.final_fbp(dense_sino, dense_angles, H, W, fbp_filter, projector)
-
-        return recon_img.reshape(image_size)
+        return sin_pre
