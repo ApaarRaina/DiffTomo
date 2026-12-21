@@ -61,8 +61,8 @@ class SCOPE:
             "otype": "FullyFusedMLP",
             "activation": "ReLU",
             "output_activation": "Sigmoid",
-            "n_neurons": 128,
-            "n_hidden_layers": 4
+            "n_neurons": 64,
+            "n_hidden_layers": 2
         }
 
         self.device = torch.device('cuda:{}'.format(str(self.gpu) if torch.cuda.is_available() else 'cpu'))
